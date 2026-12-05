@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TOEIC Repeat Audio — Luyện Nghe Lặp Lại & Transcript</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">🎧</div>
+        <div>
+          <h1>TOEIC Repeat Audio</h1>
+          <p class="subtitle">Luyện nghe lặp lại theo ETS • Test • Part • Câu</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="connectionBadge" class="status-badge status-offline" title="Trạng thái kết nối Cloudflare Worker">
+          Chế độ Local
+        </span>
+        <label class="btn btn-secondary" for="localFileInput" title="Chọn nhanh file audio từ máy để nghe lặp lại">
+          📂 Nghe file máy
+        </label>
+        <input id="localFileInput" type="file" accept="audio/*" hidden />
+        <button id="openUploadBtn" class="btn btn-primary" type="button">☁️ Upload lên R2</button>
+        <button id="openSettingsBtn" class="btn btn-ghost" type="button" title="Cài đặt Worker URL & Admin PIN">⚙️</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Cột trái: Bộ lọc & Danh sách bài nghe -->
+    <section class="panel library-panel">
+      <div class="panel-header">
+        <h2>Thư viện bài nghe</h2>
+        <div class="panel-header-right">
+          <span id="trackCount" class="count-pill">0 bài</span>
+          <button id="refreshBtn" class="btn-icon" type="button" title="Tải lại danh sách từ R2">↻</button>
+        </div>
+      </div>
+
+      <div class="filters">
+        <div class="filter-grid">
+          <label class="field">
+            <span>Bộ ETS</span>
+            <select id="filterEts">
+              <option value="">Tất cả ETS</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Test</span>
+            <select id="filterTest">
+              <option value="">Tất cả Test</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Part</span>
+            <select id="filterPart">
+              <option value="">Tất cả Part</option>
+              <option value="Part 1">Part 1</option>
+              <option value="Part 2">Part 2</option>
+              <option value="Part 3">Part 3</option>
+              <option value="Part 4">Part 4</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Tìm câu / tên</span>
+            <input id="filterSearch" type="search" placeholder="VD: 32-34..." />
+          </label>
+        </div>
+        <button id="clearFiltersBtn" class="link-btn" type="button">Xóa bộ lọc</button>
+      </div>
+
+      <div id="trackList" class="track-list" aria-live="polite"></div>
+    </section>
+
+    <!-- Cột phải: Trình phát lặp lại & Transcript -->
+    <section class="workspace-col">
+      <!-- Trình phát -->
+      <div class="panel player-panel">
+        <div class="now-playing">
+          <div id="playerBadges" class="badges"></div>
+          <h2 id="playerTitle">Chọn một bài nghe hoặc mở file từ máy</h2>
+          <p id="playerMeta" class="muted">Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Phát lại từ đầu)</p>
+        </div>
+
+        <audio id="audioEl" preload="metadata"></audio>
+
+        <div class="progress-wrap">
+          <span id="currentTimeLabel" class="time-label">0:00</span>
+          <input id="seekBar" class="seek-bar" type="range" min="0" max="100" value="0" step="0.1" disabled />
+          <span id="durationLabel" class="time-label">0:00</span>
+        </div>
+
+        <div class="transport">
+          <button id="rewindBtn" class="btn btn-secondary" type="button" disabled>-5s</button>
+          <button id="playPauseBtn" class="btn btn-primary btn-play" type="button" disabled>▶ Phát</button>
+          <button id="forwardBtn" class="btn btn-secondary" type="button" disabled>+5s</button>
+          <button id="restartBtn" class="btn btn-ghost" type="button" disabled title="Phát lại từ lần 1">⏮ Lại từ đầu</button>
+        </div>
+
+        <div id="repeatStatusBox" class="repeat-status">
+          Sẵn sàng — Chọn số lần lặp bên dưới rồi bấm Phát.
+        </div>
+
+        <div class="controls-grid">
+          <div class="control-group">
+            <label>Số lần lặp lại</label>
+            <div class="chip-row" id="repeatPresets">
+              <button type="button" class="chip" data-repeat="1">1×</button>
+              <button type="button" class="chip" data-repeat="2">2×</button>
+              <button type="button" class="chip active" data-repeat="3">3×</button>
+              <button type="button" class="chip" data-repeat="5">5×</button>
+              <button type="button" class="chip" data-repeat="10">10×</button>
+              <button type="button" class="chip" data-repeat="0">∞</button>
+              <input id="customRepeatInput" class="mini-input" type="number" min="1" max="99" value="3" title="Nhập số lần lặp tùy chọn" />
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label>Nghỉ giữa các lần lặp</label>
+            <div class="chip-row" id="gapPresets">
+              <button type="button" class="chip" data-gap="0">0s</button>
+              <button type="button" class="chip active" data-gap="1.5">1.5s</button>
+              <button type="button" class="chip" data-gap="3">3s</button>
+              <button type="button" class="chip" data-gap="5">5s</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label>Tốc độ phát</label>
+            <div class="chip-row" id="speedPresets">
+              <button type="button" class="chip" data-speed="0.75">0.75×</button>
+              <button type="button" class="chip" data-speed="0.9">0.9×</button>
+              <button type="button" class="chip active" data-speed="1">1.0×</button>
+              <button type="button" class="chip" data-speed="1.15">1.15×</button>
+              <button type="button" class="chip" data-speed="1.25">1.25×</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Khung Transcript Anh - Việt -->
+      <div class="panel transcript-panel">
+        <div class="panel-header">
+          <h2>Transcript (Anh — Việt)</h2>
+          <div class="transcript-toolbar">
+            <div class="segmented" id="transcriptModeGroup">
+              <button type="button" class="seg-btn" data-mode="hide">Ẩn</button>
+              <button type="button" class="seg-btn" data-mode="en">Chỉ Anh</button>
+              <button type="button" class="seg-btn active" data-mode="both">Anh + Việt</button>
+            </div>
+            <button id="editTranscriptBtn" class="btn btn-secondary btn-sm" type="button" disabled>
+              ✏️ Nhập / Sửa
+            </button>
+          </div>
+        </div>
+
+        <div id="transcriptContent" class="transcript-body">
+          <p class="empty-state">Chọn một bài nghe để xem hoặc nhập transcript song ngữ Anh - Việt.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal Upload lên Cloudflare R2 -->
+  <dialog id="uploadModal" class="modal">
+    <form id="uploadForm" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3>☁️ Upload file nghe lên Cloudflare R2</h3>
+        <button type="button" class="btn-icon close-modal" data-close="uploadModal">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="uploadWarning" class="alert alert-warn" hidden>
+          Bạn chưa cấu hình <strong>Worker API URL</strong>. Hãy bấm ⚙️ Cài đặt để nhập URL Cloudflare Worker trước khi upload.
+        </div>
+
+        <label class="field">
+          <span>File Audio (.mp3, .m4a, .wav, .ogg — tối đa 50MB) *</span>
+          <input id="uploadFile" type="file" accept="audio/*" required />
+        </label>
+
+        <div class="form-grid-2">
+          <label class="field">
+            <span>ETS năm nào *</span>
+            <input id="uploadEts" type="text" list="etsSuggestions" placeholder="VD: ETS 2024" required />
+            <datalist id="etsSuggestions">
+              <option value="ETS 2026"></option>
+              <option value="ETS 2025"></option>
+              <option value="ETS 2024"></option>
+              <option value="ETS 2023"></option>
+              <option value="ETS 2022"></option>
+            </datalist>
+          </label>
+
+          <label class="field">
+            <span>Test nào *</span>
+            <input id="uploadTest" type="text" list="testSuggestions" placeholder="VD: Test 1" required />
+            <datalist id="testSuggestions">
+              <option value="Test 1"></option>
+              <option value="Test 2"></option>
+              <option value="Test 3"></option>
+              <option value="Test 4"></option>
+              <option value="Test 5"></option>
+              <option value="Test 6"></option>
+              <option value="Test 7"></option>
+              <option value="Test 8"></option>
+              <option value="Test 9"></option>
+              <option value="Test 10"></option>
+            </datalist>
+          </label>
+
+          <label class="field">
+            <span>Part nào *</span>
+            <select id="uploadPart" required>
+              <option value="Part 1">Part 1</option>
+              <option value="Part 2">Part 2</option>
+              <option value="Part 3" selected>Part 3</option>
+              <option value="Part 4">Part 4</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>Câu nào tới câu nào *</span>
+            <input id="uploadQuestions" type="text" placeholder="VD: 32-34 hoặc 7" required />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Tiêu đề / Ghi chú (tùy chọn)</span>
+          <input id="uploadTitle" type="text" placeholder="VD: Hội thoại tại sân bay (để trống sẽ tự tạo)" />
+        </label>
+
+        <label class="field">
+          <span>Mã PIN quản trị (ADMIN_PIN) *</span>
+          <input id="uploadPin" type="password" placeholder="Nhập mã PIN bạn đã cài trên Cloudflare Worker" required />
+        </label>
+
+        <div id="uploadStatus" class="status-text"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost close-modal" data-close="uploadModal">Hủy</button>
+        <button id="uploadSubmitBtn" type="submit" class="btn btn-primary">Upload lên R2</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal Nhập / Sửa Transcript Anh - Việt -->
+  <dialog id="transcriptModal" class="modal modal-lg">
+    <form id="transcriptForm" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3>✏️ Nhập / Sửa Transcript Anh — Việt</h3>
+        <button type="button" class="btn-icon close-modal" data-close="transcriptModal">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <p id="transcriptModalTrackName" class="muted"></p>
+
+        <details class="quick-paste">
+          <summary>⚡ Nhập nhanh bằng cách dán nhiều dòng (Anh ở trái, Việt ở phải)</summary>
+          <div class="paste-grid">
+            <label class="field">
+              <span>Tiếng Anh (mỗi dòng 1 câu, có thể ghi "Man: ...")</span>
+              <textarea id="quickPasteEn" rows="4" placeholder="Man: Excuse me, is this seat taken?&#10;Woman: No, please go ahead."></textarea>
+            </label>
+            <label class="field">
+              <span>Tiếng Việt (tương ứng từng dòng)</span>
+              <textarea id="quickPasteVi" rows="4" placeholder="Xin lỗi, chỗ này có ai ngồi chưa?&#10;Chưa đâu, bạn cứ ngồi tự nhiên nhé."></textarea>
+            </label>
+          </div>
+          <button id="applyQuickPasteBtn" type="button" class="btn btn-secondary btn-sm">Ghép vào danh sách bên dưới</button>
+        </details>
+
+        <div id="transcriptRows" class="transcript-editor-rows"></div>
+
+        <button id="addTranscriptRowBtn" type="button" class="btn btn-secondary btn-sm">+ Thêm dòng thoại</button>
+
+        <label id="transcriptPinWrap" class="field" style="margin-top: 12px;">
+          <span>Mã PIN quản trị (để lưu lên Cloudflare R2)</span>
+          <input id="transcriptPin" type="password" placeholder="Nhập ADMIN_PIN" />
+        </label>
+
+        <div id="transcriptSaveStatus" class="status-text"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost close-modal" data-close="transcriptModal">Đóng</button>
+        <button id="saveTranscriptBtn" type="submit" class="btn btn-primary">Lưu Transcript</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Modal Cài đặt -->
+  <dialog id="settingsModal" class="modal">
+    <form id="settingsForm" class="modal-card" method="dialog">
+      <div class="modal-header">
+        <h3>⚙️ Cài đặt kết nối Cloudflare</h3>
+        <button type="button" class="btn-icon close-modal" data-close="settingsModal">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <label class="field">
+          <span>Cloudflare Worker API URL</span>
+          <input id="settingsApiUrl" type="url" placeholder="https://toeic-repeat-audio-api.yourname.workers.dev" />
+          <small class="hint">Để trống nếu bạn chỉ muốn dùng chế độ nghe file trên máy (Local).</small>
+        </label>
+
+        <label class="field">
+          <span>Lưu sẵn Admin PIN trên trình duyệt này (tùy chọn)</span>
+          <input id="settingsPin" type="password" placeholder="ADMIN_PIN để khỏi gõ lại mỗi lần upload" />
+        </label>
+
+        <div id="settingsStatus" class="status-text"></div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="testConnectionBtn" type="button" class="btn btn-secondary">Test kết nối</button>
+        <button type="submit" class="btn btn-primary">Lưu cài đặt</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

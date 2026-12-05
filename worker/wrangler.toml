@@ -1,0 +1,17 @@
+name = "toeic-repeat-audio-api"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Khai báo R2 Bucket (tạo bucket cùng tên trên Cloudflare Dashboard -> R2)
+[[r2_buckets]]
+binding = "AUDIO_BUCKET"
+bucket_name = "toeic-audio"
+
+[vars]
+# Giới hạn domain GitHub Pages của bạn nếu muốn (ví dụ: "https://username.github.io")
+# Để "*" trong lúc test cho tiện
+ALLOWED_ORIGIN = "*"
+# Tùy chọn: nếu bạn bật Public Development URL (r2.dev) hoặc Custom Domain cho R2 bucket,
+# điền vào đây (không có dấu / ở cuối), ví dụ: "https://pub-xxxx.r2.dev"
+# Nếu để trống, Worker sẽ tự stream audio trực tiếp từ R2 (có hỗ trợ tua Range 206).
+PUBLIC_R2_URL = ""
