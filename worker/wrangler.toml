@@ -8,9 +8,8 @@ binding = "AUDIO_BUCKET"
 bucket_name = "toeic-audio"
 
 [vars]
-# Giới hạn domain GitHub Pages của bạn nếu muốn (ví dụ: "https://username.github.io")
-# Để "*" trong lúc test cho tiện
-ALLOWED_ORIGIN = "*"
+# Khóa chỉ cho phép domain GitHub Pages của bạn gọi API
+ALLOWED_ORIGIN = "https://thaidotrum.github.io"
 # Tùy chọn: nếu bạn bật Public Development URL (r2.dev) hoặc Custom Domain cho R2 bucket,
 # điền vào đây (không có dấu / ở cuối), ví dụ: "https://pub-xxxx.r2.dev"
 # Nếu để trống, Worker sẽ tự stream audio trực tiếp từ R2 (có hỗ trợ tua Range 206).
