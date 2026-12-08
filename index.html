@@ -94,7 +94,10 @@
 
         <div class="progress-wrap">
           <span id="currentTimeLabel" class="time-label">0:00</span>
-          <input id="seekBar" class="seek-bar" type="range" min="0" max="100" value="0" step="0.1" disabled />
+          <div class="seek-bar-wrap">
+            <div id="segmentHighlight" class="segment-highlight" hidden></div>
+            <input id="seekBar" class="seek-bar" type="range" min="0" max="100" value="0" step="0.1" disabled />
+          </div>
           <span id="durationLabel" class="time-label">0:00</span>
         </div>
 
@@ -107,6 +110,45 @@
 
         <div id="repeatStatusBox" class="repeat-status">
           Sẵn sàng — Chọn số lần lặp bên dưới rồi bấm Phát.
+        </div>
+
+        <!-- Chọn đoạn Start - End tùy chỉnh cho từng bài -->
+        <div class="segment-box" id="segmentBox">
+          <div class="segment-header">
+            <div class="segment-title-wrap">
+              <span class="segment-title">✂️ Đoạn tùy chỉnh (Start – End)</span>
+              <span id="segmentSummaryBadge" class="segment-badge">Mặc định: Toàn bài</span>
+            </div>
+            <label class="toggle-switch" id="segmentToggleWrap" title="Bật để chỉ phát trong đoạn Start – End đã chọn">
+              <input id="segmentToggle" type="checkbox" disabled />
+              <span class="toggle-slider"></span>
+              <span id="segmentToggleLabel" class="toggle-text">Phát tùy chỉnh</span>
+            </label>
+          </div>
+
+          <div class="segment-controls">
+            <div class="segment-point">
+              <button id="setStartBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Lấy giây hiện tại làm điểm Start (phím [)">
+                📍 Đặt Start
+              </button>
+              <input id="segmentStartInput" class="time-input" type="text" placeholder="0:00" disabled title="Thời gian Start (VD: 0:12 hoặc 12.5)" />
+            </div>
+
+            <span class="segment-arrow" aria-hidden="true">→</span>
+
+            <div class="segment-point">
+              <button id="setEndBtn" class="btn btn-secondary btn-sm" type="button" disabled title="Lấy giây hiện tại làm điểm End (phím ])">
+                🏁 Đặt End
+              </button>
+              <input id="segmentEndInput" class="time-input" type="text" placeholder="0:00" disabled title="Thời gian End (VD: 0:33 hoặc 33.5)" />
+            </div>
+
+            <button id="resetSegmentBtn" class="btn btn-ghost btn-sm" type="button" disabled title="Xóa đoạn tùy chỉnh, quay về phát từ đầu đến cuối">
+              ↺ Reset
+            </button>
+          </div>
+
+          <div id="segmentFeedback" class="segment-feedback" hidden></div>
         </div>
 
         <div class="controls-grid">

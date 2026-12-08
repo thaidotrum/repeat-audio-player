@@ -3,6 +3,7 @@
     API_BASE: 'toeic_repeat_api_base',
     ADMIN_PIN: 'toeic_repeat_admin_pin',
     LOCAL_TRANSCRIPTS: 'toeic_repeat_local_transcripts',
+    TRACK_SEGMENTS: 'toeic_repeat_segments',
   };
 
   // Dữ liệu mẫu hiển thị khi chưa kết nối Cloudflare Worker (giúp xem thử giao diện lọc & transcript)
@@ -50,6 +51,16 @@
     playbackRate: 1,
     gapTimerId: null,
     gapCountdownId: null,
+    finishedAllLoops: false,
+    loopEndingGuard: false,
+    segmentRafId: null,
+
+    // Per-track custom A-B segment state
+    segment: {
+      start: null,
+      end: null,
+      enabled: false,
+    },
 
     // Transcript display mode: 'hide' | 'en' | 'both'
     transcriptMode: 'both',
@@ -78,11 +89,23 @@
     currentTimeLabel: document.getElementById('currentTimeLabel'),
     durationLabel: document.getElementById('durationLabel'),
     seekBar: document.getElementById('seekBar'),
+    segmentHighlight: document.getElementById('segmentHighlight'),
     rewindBtn: document.getElementById('rewindBtn'),
     playPauseBtn: document.getElementById('playPauseBtn'),
     forwardBtn: document.getElementById('forwardBtn'),
     restartBtn: document.getElementById('restartBtn'),
     repeatStatusBox: document.getElementById('repeatStatusBox'),
+    segmentBox: document.getElementById('segmentBox'),
+    segmentSummaryBadge: document.getElementById('segmentSummaryBadge'),
+    segmentToggleWrap: document.getElementById('segmentToggleWrap'),
+    segmentToggle: document.getElementById('segmentToggle'),
+    segmentToggleLabel: document.getElementById('segmentToggleLabel'),
+    setStartBtn: document.getElementById('setStartBtn'),
+    segmentStartInput: document.getElementById('segmentStartInput'),
+    setEndBtn: document.getElementById('setEndBtn'),
+    segmentEndInput: document.getElementById('segmentEndInput'),
+    resetSegmentBtn: document.getElementById('resetSegmentBtn'),
+    segmentFeedback: document.getElementById('segmentFeedback'),
     repeatPresets: document.getElementById('repeatPresets'),
     customRepeatInput: document.getElementById('customRepeatInput'),
     gapPresets: document.getElementById('gapPresets'),
@@ -134,6 +157,98 @@
     const m = Math.floor(sec / 60);
     const s = Math.floor(sec % 60);
     return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function formatTimePrecise(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return '';
+    const rounded = Math.round(sec * 10) / 10;
+    const m = Math.floor(rounded / 60);
+    const rem = rounded - m * 60;
+    const whole = Math.floor(rem);
+    const tenths = Math.round((rem - whole) * 10);
+    const base = `${m}:${String(whole).padStart(2, '0')}`;
+    return tenths > 0 ? `${base}.${tenths}` : base;
+  }
+
+  function parseTimeInput(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    if (/^\d+(\.\d+)?$/.test(text)) {
+      const val = parseFloat(text);
+      return Number.isFinite(val) && val >= 0 ? Math.round(val * 10) / 10 : null;
+    }
+    const parts = text.split(':');
+    if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+(\.\d+)?$/.test(parts[1])) {
+      const mins = parseInt(parts[0], 10);
+      const secs = parseFloat(parts[1]);
+      if (secs >= 60) return null;
+      return Math.round((mins * 60 + secs) * 10) / 10;
+    }
+    return null;
+  }
+
+  function getSegmentStorageKey(track) {
+    if (!track) return '';
+    return track.isLocal ? `local:${track.fileName || track.title || track.id}` : track.id;
+  }
+
+  function getTrackSegmentMap() {
+    try {
+      return JSON.parse(localStorage.getItem(STORAGE_KEYS.TRACK_SEGMENTS) || '{}');
+    } catch {
+      return {};
+    }
+  }
+
+  function loadTrackSegment(track) {
+    const key = getSegmentStorageKey(track);
+    if (!key) return { start: null, end: null, enabled: false };
+    const saved = getTrackSegmentMap()[key];
+    if (!saved || typeof saved !== 'object') return { start: null, end: null, enabled: false };
+    const start = typeof saved.start === 'number' && Number.isFinite(saved.start) && saved.start >= 0 ? saved.start : null;
+    const end = typeof saved.end === 'number' && Number.isFinite(saved.end) && saved.end >= 0 ? saved.end : null;
+    const enabled = Boolean(saved.enabled && start !== null && end !== null && end > start);
+    return { start, end, enabled };
+  }
+
+  function saveTrackSegment(track, seg) {
+    const key = getSegmentStorageKey(track);
+    if (!key) return;
+    const map = getTrackSegmentMap();
+    if (seg.start === null && seg.end === null) {
+      delete map[key];
+    } else {
+      map[key] = {
+        start: seg.start,
+        end: seg.end,
+        enabled: Boolean(seg.enabled && hasValidSegment(seg)),
+      };
+    }
+    localStorage.setItem(STORAGE_KEYS.TRACK_SEGMENTS, JSON.stringify(map));
+  }
+
+  function hasValidSegment(seg = state.segment) {
+    return (
+      typeof seg.start === 'number' &&
+      typeof seg.end === 'number' &&
+      Number.isFinite(seg.start) &&
+      Number.isFinite(seg.end) &&
+      seg.end > seg.start
+    );
+  }
+
+  function isSegmentActive() {
+    return Boolean(state.segment.enabled && hasValidSegment());
+  }
+
+  function getStartPoint() {
+    return isSegmentActive() ? state.segment.start : 0;
+  }
+
+  function getSegmentRangeLabel() {
+    return isSegmentActive()
+      ? ` [${formatTimePrecise(state.segment.start)} → ${formatTimePrecise(state.segment.end)}]`
+      : '';
   }
 
   function escapeHtml(str) {
@@ -252,10 +367,13 @@
       return;
     }
 
+    const segMap = getTrackSegmentMap();
     els.trackList.innerHTML = tracks
       .map((t) => {
         const isActive = state.currentTrack && state.currentTrack.id === t.id;
         const hasTranscript = Array.isArray(t.transcript) && t.transcript.length > 0;
+        const seg = segMap[getSegmentStorageKey(t)];
+        const hasSeg = seg && hasValidSegment(seg);
         return `
           <div class="track-item ${isActive ? 'active' : ''}" data-id="${escapeHtml(t.id)}" role="button" tabindex="0">
             <div class="track-item-top">
@@ -265,6 +383,7 @@
                 ${t.test ? `<span class="tag">${escapeHtml(t.test)}</span>` : ''}
                 ${t.part ? `<span class="tag tag-part">${escapeHtml(t.part)}</span>` : ''}
                 ${t.questions ? `<span class="tag tag-q">Câu ${escapeHtml(t.questions)}</span>` : ''}
+                ${hasSeg ? `<span class="tag tag-seg" title="Đã đặt đoạn tùy chỉnh">✂️ ${formatTimePrecise(seg.start)}–${formatTimePrecise(seg.end)}</span>` : ''}
                 ${hasTranscript ? '<span class="tag" title="Đã có transcript">📝</span>' : ''}
               </div>
               ${!t.isLocal && !t.isDemo ? `<button type="button" class="track-delete-btn" data-delete-id="${escapeHtml(t.id)}" title="Xóa khỏi R2">🗑</button>` : ''}
@@ -276,7 +395,7 @@
       .join('');
   }
 
-  // ===== Player & Repeat Engine =====
+  // ===== Player, Repeat & A-B Segment Engine =====
   function clearGapTimers() {
     if (state.gapTimerId) {
       clearTimeout(state.gapTimerId);
@@ -286,6 +405,228 @@
       clearInterval(state.gapCountdownId);
       state.gapCountdownId = null;
     }
+  }
+
+  function stopSegmentMonitor() {
+    if (state.segmentRafId) {
+      cancelAnimationFrame(state.segmentRafId);
+      state.segmentRafId = null;
+    }
+  }
+
+  function startSegmentMonitor() {
+    stopSegmentMonitor();
+    if (!isSegmentActive() || els.audioEl.paused) return;
+
+    const tick = () => {
+      if (!isSegmentActive() || els.audioEl.paused) {
+        state.segmentRafId = null;
+        return;
+      }
+      checkSegmentEnd();
+      if (!els.audioEl.paused && isSegmentActive()) {
+        state.segmentRafId = requestAnimationFrame(tick);
+      } else {
+        state.segmentRafId = null;
+      }
+    };
+    state.segmentRafId = requestAnimationFrame(tick);
+  }
+
+  function checkSegmentEnd() {
+    if (!isSegmentActive() || els.audioEl.paused || state.loopEndingGuard) return;
+    if (els.audioEl.currentTime >= state.segment.end - 0.03) {
+      state.loopEndingGuard = true;
+      stopSegmentMonitor();
+      els.audioEl.pause();
+      els.audioEl.currentTime = state.segment.end;
+      if (!els.seekBar.matches(':active')) {
+        els.seekBar.value = state.segment.end;
+      }
+      els.currentTimeLabel.textContent = formatTime(state.segment.end);
+      handleLoopComplete();
+    }
+  }
+
+  function handleLoopComplete() {
+    updatePlayButton();
+    const shouldContinue = state.targetRepeats === 0 || state.currentLoop < state.targetRepeats;
+    const rangeLabel = getSegmentRangeLabel();
+
+    if (!shouldContinue) {
+      state.finishedAllLoops = true;
+      state.loopEndingGuard = false;
+      updateRepeatStatus(`✅ Hoàn thành ${state.currentLoop} / ${state.targetRepeats} lần lặp${rangeLabel}!`, 'done');
+      return;
+    }
+
+    state.currentLoop += 1;
+    const nextTotal = state.targetRepeats === 0 ? '∞' : state.targetRepeats;
+
+    if (state.gapSeconds <= 0) {
+      els.audioEl.currentTime = getStartPoint();
+      els.audioEl.playbackRate = state.playbackRate;
+      state.loopEndingGuard = false;
+      els.audioEl.play().catch((e) => console.error(e));
+      startSegmentMonitor();
+      announcePlayingLoop();
+      return;
+    }
+
+    let remaining = state.gapSeconds;
+    updateRepeatStatus(`⏳ Nghỉ ${remaining.toFixed(1)}s trước lần ${state.currentLoop} / ${nextTotal}${rangeLabel}...`, 'waiting');
+
+    state.gapCountdownId = setInterval(() => {
+      remaining = Math.max(0, remaining - 0.1);
+      updateRepeatStatus(`⏳ Nghỉ ${remaining.toFixed(1)}s trước lần ${state.currentLoop} / ${nextTotal}${rangeLabel}...`, 'waiting');
+    }, 100);
+
+    state.gapTimerId = setTimeout(() => {
+      clearGapTimers();
+      els.audioEl.currentTime = getStartPoint();
+      els.audioEl.playbackRate = state.playbackRate;
+      state.loopEndingGuard = false;
+      els.audioEl.play().catch((e) => console.error(e));
+      startSegmentMonitor();
+      announcePlayingLoop();
+    }, state.gapSeconds * 1000);
+  }
+
+  function updateSegmentHighlight() {
+    const duration = els.audioEl.duration;
+    if (!Number.isFinite(duration) || duration <= 0 || !hasValidSegment()) {
+      els.segmentHighlight.hidden = true;
+      return;
+    }
+    const startPct = Math.max(0, Math.min(100, (state.segment.start / duration) * 100));
+    const endPct = Math.max(startPct, Math.min(100, (state.segment.end / duration) * 100));
+    els.segmentHighlight.style.left = `${startPct}%`;
+    els.segmentHighlight.style.width = `${Math.max(0.5, endPct - startPct)}%`;
+    els.segmentHighlight.classList.toggle('active', isSegmentActive());
+    els.segmentHighlight.hidden = false;
+  }
+
+  function renderSegmentUI(feedbackMsg = '') {
+    const hasAudio = Boolean(state.currentTrack?.audioUrl);
+    const valid = hasValidSegment();
+    const active = isSegmentActive();
+
+    els.setStartBtn.disabled = !hasAudio;
+    els.setEndBtn.disabled = !hasAudio;
+    els.segmentStartInput.disabled = !hasAudio;
+    els.segmentEndInput.disabled = !hasAudio;
+    els.resetSegmentBtn.disabled = !hasAudio || (state.segment.start === null && state.segment.end === null);
+
+    const canToggle = hasAudio && valid;
+    els.segmentToggle.disabled = !canToggle;
+    els.segmentToggleWrap.classList.toggle('disabled', !canToggle);
+    els.segmentToggle.checked = active;
+    els.segmentBox.classList.toggle('is-active', active);
+
+    if (document.activeElement !== els.segmentStartInput) {
+      els.segmentStartInput.value = state.segment.start !== null ? formatTimePrecise(state.segment.start) : '';
+    }
+    if (document.activeElement !== els.segmentEndInput) {
+      els.segmentEndInput.value = state.segment.end !== null ? formatTimePrecise(state.segment.end) : '';
+    }
+
+    if (active) {
+      els.segmentSummaryBadge.textContent = `Đang bật: ${formatTimePrecise(state.segment.start)} → ${formatTimePrecise(state.segment.end)}`;
+      els.segmentSummaryBadge.className = 'segment-badge active';
+    } else if (valid) {
+      els.segmentSummaryBadge.textContent = `Đã chọn: ${formatTimePrecise(state.segment.start)} → ${formatTimePrecise(state.segment.end)} (đang tắt)`;
+      els.segmentSummaryBadge.className = 'segment-badge ready';
+    } else if (state.segment.start !== null && state.segment.end === null) {
+      els.segmentSummaryBadge.textContent = `Start: ${formatTimePrecise(state.segment.start)} — Chọn thêm End`;
+      els.segmentSummaryBadge.className = 'segment-badge';
+    } else if (state.segment.start === null && state.segment.end !== null) {
+      els.segmentSummaryBadge.textContent = `End: ${formatTimePrecise(state.segment.end)} — Chọn thêm Start`;
+      els.segmentSummaryBadge.className = 'segment-badge';
+    } else {
+      els.segmentSummaryBadge.textContent = 'Mặc định: Toàn bài';
+      els.segmentSummaryBadge.className = 'segment-badge';
+    }
+
+    let err = feedbackMsg;
+    if (!err && state.segment.start !== null && state.segment.end !== null && state.segment.end <= state.segment.start) {
+      err = `Điểm End (${formatTimePrecise(state.segment.end)}) phải lớn hơn điểm Start (${formatTimePrecise(state.segment.start)}).`;
+    }
+    if (err) {
+      els.segmentFeedback.textContent = err;
+      els.segmentFeedback.hidden = false;
+    } else {
+      els.segmentFeedback.textContent = '';
+      els.segmentFeedback.hidden = true;
+    }
+
+    updateSegmentHighlight();
+  }
+
+  function applySegmentChange(nextStart, nextEnd, nextEnabled, feedbackMsg = '') {
+    if (!state.currentTrack?.audioUrl) return;
+    const duration = Number.isFinite(els.audioEl.duration) && els.audioEl.duration > 0 ? els.audioEl.duration : null;
+
+    let start = nextStart;
+    let end = nextEnd;
+    if (start !== null && duration !== null) start = Math.max(0, Math.min(duration, start));
+    if (end !== null && duration !== null) end = Math.max(0, Math.min(duration, end));
+
+    const valid = typeof start === 'number' && typeof end === 'number' && end > start;
+    const enabled = Boolean(nextEnabled && valid);
+
+    state.segment = { start, end, enabled };
+    saveTrackSegment(state.currentTrack, state.segment);
+    renderSegmentUI(feedbackMsg);
+    renderTrackList();
+
+    if (enabled) {
+      if (!els.audioEl.paused) {
+        if (els.audioEl.currentTime < start || els.audioEl.currentTime >= end - 0.05) {
+          els.audioEl.currentTime = start;
+        }
+        state.loopEndingGuard = false;
+        startSegmentMonitor();
+        announcePlayingLoop();
+      } else {
+        clearGapTimers();
+        if (els.audioEl.currentTime < start || els.audioEl.currentTime >= end - 0.05) {
+          els.audioEl.currentTime = start;
+          els.seekBar.value = start;
+          els.currentTimeLabel.textContent = formatTime(start);
+        }
+        const targetText = state.targetRepeats === 0 ? 'vô hạn (∞)' : `${state.targetRepeats} lần`;
+        updateRepeatStatus(`✂️ Sẵn sàng phát đoạn [${formatTimePrecise(start)} → ${formatTimePrecise(end)}] — Lặp ${targetText}.`);
+      }
+    } else {
+      stopSegmentMonitor();
+      if (!els.audioEl.paused) {
+        announcePlayingLoop();
+      } else if (state.currentTrack?.audioUrl && !state.gapTimerId) {
+        const targetText = state.targetRepeats === 0 ? 'vô hạn (∞)' : `${state.targetRepeats} lần`;
+        updateRepeatStatus(`Sẵn sàng phát toàn bài — Đã chọn lặp ${targetText}.`);
+      }
+    }
+  }
+
+  function setStartFromCurrent() {
+    if (!state.currentTrack?.audioUrl) return;
+    const now = Math.round(els.audioEl.currentTime * 10) / 10;
+    applySegmentChange(now, state.segment.end, state.segment.enabled);
+  }
+
+  function setEndFromCurrent() {
+    if (!state.currentTrack?.audioUrl) return;
+    const now = Math.round(els.audioEl.currentTime * 10) / 10;
+    applySegmentChange(state.segment.start, now, state.segment.enabled);
+  }
+
+  function resetSegment() {
+    if (!state.currentTrack?.audioUrl) return;
+    clearGapTimers();
+    stopSegmentMonitor();
+    state.loopEndingGuard = false;
+    state.finishedAllLoops = false;
+    applySegmentChange(null, null, false);
   }
 
   function updateRepeatStatus(text, tone = '') {
@@ -300,9 +641,13 @@
 
   function selectTrack(track, autoPlay = false) {
     clearGapTimers();
+    stopSegmentMonitor();
     els.audioEl.pause();
     state.currentTrack = track;
     state.currentLoop = 0;
+    state.finishedAllLoops = false;
+    state.loopEndingGuard = false;
+    state.segment = loadTrackSegment(track);
 
     // Badges
     const tags = [];
@@ -316,7 +661,7 @@
     els.playerTitle.textContent = track.title || track.fileName || 'Bài nghe';
     els.playerMeta.textContent = track.isDemo
       ? 'Đây là bài mẫu để xem giao diện Transcript. Bấm "📂 Nghe file máy" hoặc "☁️ Upload lên R2" để nghe file thật.'
-      : 'Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Phát lại từ đầu)';
+      : 'Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Lại từ đầu) • [ / ] (Đặt Start / End)';
 
     const hasAudio = Boolean(track.audioUrl);
     els.audioEl.src = hasAudio ? track.audioUrl : '';
@@ -332,9 +677,15 @@
     els.restartBtn.disabled = !hasAudio;
     els.editTranscriptBtn.disabled = false;
 
+    renderSegmentUI();
+
     if (hasAudio) {
       const targetText = state.targetRepeats === 0 ? 'vô hạn (∞)' : `${state.targetRepeats} lần`;
-      updateRepeatStatus(`Sẵn sàng phát — Đã chọn lặp ${targetText}.`);
+      if (isSegmentActive()) {
+        updateRepeatStatus(`✂️ Sẵn sàng phát đoạn [${formatTimePrecise(state.segment.start)} → ${formatTimePrecise(state.segment.end)}] — Lặp ${targetText}.`);
+      } else {
+        updateRepeatStatus(`Sẵn sàng phát — Đã chọn lặp ${targetText}.`);
+      }
       if (autoPlay) startPlaybackFromLoop1();
     } else {
       updateRepeatStatus('Bài mẫu chưa có file audio — Hãy mở file từ máy hoặc upload lên R2.');
@@ -349,17 +700,21 @@
     if (!state.currentTrack?.audioUrl) return;
     clearGapTimers();
     state.currentLoop = 1;
-    els.audioEl.currentTime = 0;
+    state.finishedAllLoops = false;
+    state.loopEndingGuard = false;
+    els.audioEl.currentTime = getStartPoint();
     els.audioEl.playbackRate = state.playbackRate;
     els.audioEl.play().catch((e) => console.error(e));
+    startSegmentMonitor();
     announcePlayingLoop();
   }
 
   function announcePlayingLoop() {
+    const rangeLabel = getSegmentRangeLabel();
     if (state.targetRepeats === 0) {
-      updateRepeatStatus(`🔊 Đang phát — Lần ${state.currentLoop} / ∞`);
+      updateRepeatStatus(`🔊 Đang phát${rangeLabel} — Lần ${state.currentLoop} / ∞`);
     } else {
-      updateRepeatStatus(`🔊 Đang phát — Lần ${state.currentLoop} / ${state.targetRepeats}`);
+      updateRepeatStatus(`🔊 Đang phát${rangeLabel} — Lần ${state.currentLoop} / ${state.targetRepeats}`);
     }
   }
 
@@ -369,34 +724,75 @@
     // Nếu đang trong khoảng nghỉ giữa 2 lần lặp -> hủy nghỉ và phát luôn
     if (state.gapTimerId) {
       clearGapTimers();
-      els.audioEl.currentTime = 0;
+      state.loopEndingGuard = false;
+      els.audioEl.currentTime = getStartPoint();
+      els.audioEl.playbackRate = state.playbackRate;
       els.audioEl.play().catch((e) => console.error(e));
+      startSegmentMonitor();
       announcePlayingLoop();
       return;
     }
 
     if (els.audioEl.paused) {
-      if (state.currentLoop === 0 || (state.targetRepeats > 0 && state.currentLoop >= state.targetRepeats && els.audioEl.ended)) {
+      if (state.currentLoop === 0 || state.finishedAllLoops || (state.targetRepeats > 0 && state.currentLoop >= state.targetRepeats && els.audioEl.ended)) {
         startPlaybackFromLoop1();
       } else {
-        if (els.audioEl.ended) els.audioEl.currentTime = 0;
+        if (els.audioEl.ended) {
+          els.audioEl.currentTime = getStartPoint();
+        } else if (isSegmentActive() && (els.audioEl.currentTime < state.segment.start || els.audioEl.currentTime >= state.segment.end - 0.05)) {
+          els.audioEl.currentTime = state.segment.start;
+        }
+        state.loopEndingGuard = false;
         els.audioEl.playbackRate = state.playbackRate;
         els.audioEl.play().catch((e) => console.error(e));
+        startSegmentMonitor();
         announcePlayingLoop();
       }
     } else {
+      stopSegmentMonitor();
       els.audioEl.pause();
       const total = state.targetRepeats === 0 ? '∞' : state.targetRepeats;
-      updateRepeatStatus(`⏸ Đã tạm dừng ở lần ${state.currentLoop} / ${total}`);
+      updateRepeatStatus(`⏸ Đã tạm dừng${getSegmentRangeLabel()} ở lần ${state.currentLoop} / ${total}`);
     }
   }
 
-  els.audioEl.addEventListener('play', updatePlayButton);
-  els.audioEl.addEventListener('pause', updatePlayButton);
+  els.audioEl.addEventListener('play', () => {
+    updatePlayButton();
+    startSegmentMonitor();
+  });
+  els.audioEl.addEventListener('pause', () => {
+    updatePlayButton();
+    stopSegmentMonitor();
+  });
 
   els.audioEl.addEventListener('loadedmetadata', () => {
-    els.seekBar.max = els.audioEl.duration || 0;
-    els.durationLabel.textContent = formatTime(els.audioEl.duration);
+    const duration = els.audioEl.duration || 0;
+    els.seekBar.max = duration;
+    els.durationLabel.textContent = formatTime(duration);
+
+    // Kẹp lại segment đã lưu nếu vượt quá thời lượng file
+    if (duration > 0 && (state.segment.start !== null || state.segment.end !== null)) {
+      let changed = false;
+      if (state.segment.start !== null && state.segment.start > duration) {
+        state.segment.start = Math.max(0, Math.round((duration - 0.5) * 10) / 10);
+        changed = true;
+      }
+      if (state.segment.end !== null && state.segment.end > duration) {
+        state.segment.end = Math.round(duration * 10) / 10;
+        changed = true;
+      }
+      if (changed) {
+        if (!hasValidSegment()) state.segment.enabled = false;
+        saveTrackSegment(state.currentTrack, state.segment);
+      }
+    }
+
+    if (isSegmentActive() && els.audioEl.paused && els.audioEl.currentTime < state.segment.start) {
+      els.audioEl.currentTime = state.segment.start;
+      els.seekBar.value = state.segment.start;
+      els.currentTimeLabel.textContent = formatTime(state.segment.start);
+    }
+    renderSegmentUI();
   });
 
   els.audioEl.addEventListener('timeupdate', () => {
@@ -404,42 +800,14 @@
       els.seekBar.value = els.audioEl.currentTime;
     }
     els.currentTimeLabel.textContent = formatTime(els.audioEl.currentTime);
+    checkSegmentEnd();
   });
 
   els.audioEl.addEventListener('ended', () => {
-    updatePlayButton();
-    const shouldContinue = state.targetRepeats === 0 || state.currentLoop < state.targetRepeats;
-
-    if (!shouldContinue) {
-      updateRepeatStatus(`✅ Hoàn thành ${state.currentLoop} / ${state.targetRepeats} lần lặp!`, 'done');
-      return;
-    }
-
-    state.currentLoop += 1;
-    const nextTotal = state.targetRepeats === 0 ? '∞' : state.targetRepeats;
-
-    if (state.gapSeconds <= 0) {
-      els.audioEl.currentTime = 0;
-      els.audioEl.play().catch((e) => console.error(e));
-      announcePlayingLoop();
-      return;
-    }
-
-    let remaining = state.gapSeconds;
-    updateRepeatStatus(`⏳ Nghỉ ${remaining.toFixed(1)}s trước lần ${state.currentLoop} / ${nextTotal}...`, 'waiting');
-
-    state.gapCountdownId = setInterval(() => {
-      remaining = Math.max(0, remaining - 0.1);
-      updateRepeatStatus(`⏳ Nghỉ ${remaining.toFixed(1)}s trước lần ${state.currentLoop} / ${nextTotal}...`, 'waiting');
-    }, 100);
-
-    state.gapTimerId = setTimeout(() => {
-      clearGapTimers();
-      els.audioEl.currentTime = 0;
-      els.audioEl.playbackRate = state.playbackRate;
-      els.audioEl.play().catch((e) => console.error(e));
-      announcePlayingLoop();
-    }, state.gapSeconds * 1000);
+    stopSegmentMonitor();
+    if (state.loopEndingGuard) return;
+    state.loopEndingGuard = true;
+    handleLoopComplete();
   });
 
   els.seekBar.addEventListener('input', () => {
@@ -447,15 +815,60 @@
   });
   els.seekBar.addEventListener('change', () => {
     els.audioEl.currentTime = Number(els.seekBar.value);
+    state.loopEndingGuard = false;
   });
+
+  function seekBy(deltaSec) {
+    const duration = els.audioEl.duration || 0;
+    const minT = isSegmentActive() ? state.segment.start : 0;
+    const maxT = isSegmentActive() ? Math.max(minT, state.segment.end - 0.2) : duration;
+    els.audioEl.currentTime = Math.max(minT, Math.min(maxT, els.audioEl.currentTime + deltaSec));
+  }
 
   els.playPauseBtn.addEventListener('click', togglePlayPause);
   els.restartBtn.addEventListener('click', startPlaybackFromLoop1);
-  els.rewindBtn.addEventListener('click', () => {
-    els.audioEl.currentTime = Math.max(0, els.audioEl.currentTime - 5);
+  els.rewindBtn.addEventListener('click', () => seekBy(-5));
+  els.forwardBtn.addEventListener('click', () => seekBy(5));
+
+  // Segment UI Events
+  els.setStartBtn.addEventListener('click', setStartFromCurrent);
+  els.setEndBtn.addEventListener('click', setEndFromCurrent);
+  els.resetSegmentBtn.addEventListener('click', resetSegment);
+
+  els.segmentToggle.addEventListener('change', () => {
+    if (!hasValidSegment()) {
+      els.segmentToggle.checked = false;
+      return;
+    }
+    applySegmentChange(state.segment.start, state.segment.end, els.segmentToggle.checked);
   });
-  els.forwardBtn.addEventListener('click', () => {
-    els.audioEl.currentTime = Math.min(els.audioEl.duration || 0, els.audioEl.currentTime + 5);
+
+  els.segmentStartInput.addEventListener('change', () => {
+    const raw = els.segmentStartInput.value.trim();
+    if (!raw) {
+      applySegmentChange(null, state.segment.end, false);
+      return;
+    }
+    const parsed = parseTimeInput(raw);
+    if (parsed === null) {
+      renderSegmentUI('Định dạng Start không hợp lệ (dùng dạng 0:12 hoặc 12.5).');
+      return;
+    }
+    applySegmentChange(parsed, state.segment.end, state.segment.enabled);
+  });
+
+  els.segmentEndInput.addEventListener('change', () => {
+    const raw = els.segmentEndInput.value.trim();
+    if (!raw) {
+      applySegmentChange(state.segment.start, null, false);
+      return;
+    }
+    const parsed = parseTimeInput(raw);
+    if (parsed === null) {
+      renderSegmentUI('Định dạng End không hợp lệ (dùng dạng 0:33 hoặc 33.5).');
+      return;
+    }
+    applySegmentChange(state.segment.start, parsed, state.segment.enabled);
   });
 
   // Repeat / Gap / Speed presets
@@ -468,7 +881,7 @@
     els.repeatPresets.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === btn));
     if (state.currentTrack?.audioUrl && els.audioEl.paused) {
       const targetText = val === 0 ? 'vô hạn (∞)' : `${val} lần`;
-      updateRepeatStatus(`Đã chọn lặp ${targetText}.`);
+      updateRepeatStatus(`Đã chọn lặp ${targetText}${getSegmentRangeLabel()}.`);
     }
   });
 
@@ -506,13 +919,19 @@
       togglePlayPause();
     } else if (e.code === 'ArrowLeft') {
       e.preventDefault();
-      els.audioEl.currentTime = Math.max(0, els.audioEl.currentTime - 5);
+      seekBy(-5);
     } else if (e.code === 'ArrowRight') {
       e.preventDefault();
-      els.audioEl.currentTime = Math.min(els.audioEl.duration || 0, els.audioEl.currentTime + 5);
+      seekBy(5);
     } else if (e.key.toLowerCase() === 'r') {
       e.preventDefault();
       startPlaybackFromLoop1();
+    } else if (e.key === '[') {
+      e.preventDefault();
+      setStartFromCurrent();
+    } else if (e.key === ']') {
+      e.preventDefault();
+      setEndFromCurrent();
     }
   });
 
@@ -570,10 +989,19 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      const map = getTrackSegmentMap();
+      if (map[trackId]) {
+        delete map[trackId];
+        localStorage.setItem(STORAGE_KEYS.TRACK_SEGMENTS, JSON.stringify(map));
+      }
       if (state.currentTrack?.id === trackId) {
+        clearGapTimers();
+        stopSegmentMonitor();
         state.currentTrack = null;
+        state.segment = { start: null, end: null, enabled: false };
         els.audioEl.pause();
         els.audioEl.src = '';
+        renderSegmentUI();
       }
       await loadRemoteTracks();
     } catch (err) {
