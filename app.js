@@ -2,6 +2,7 @@
   const STORAGE_KEYS = {
     API_BASE: 'toeic_repeat_api_base',
     ADMIN_PIN: 'toeic_repeat_admin_pin',
+    AUTH_SESSION: 'toeic_repeat_auth',
     LOCAL_TRANSCRIPTS: 'toeic_repeat_local_transcripts',
     TRACK_SEGMENTS: 'toeic_repeat_segments',
   };
@@ -37,9 +38,29 @@
     },
   ];
 
+  function readStoredAuth() {
+    for (const store of [sessionStorage, localStorage]) {
+      try {
+        const raw = store.getItem(STORAGE_KEYS.AUTH_SESSION);
+        if (!raw) continue;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.role === 'admin' && typeof parsed.pin === 'string' && parsed.pin) {
+          return { role: 'admin', username: parsed.username || 'admin', pin: parsed.pin };
+        }
+      } catch {
+        // ignore corrupted storage
+      }
+    }
+    return { role: 'guest', username: 'guest', pin: '' };
+  }
+
+  const initialAuth = readStoredAuth();
+
   const state = {
     apiBase: (localStorage.getItem(STORAGE_KEYS.API_BASE) || window.APP_CONFIG?.DEFAULT_API_BASE || '').replace(/\/+$/, ''),
-    adminPin: localStorage.getItem(STORAGE_KEYS.ADMIN_PIN) || '',
+    role: initialAuth.role,
+    username: initialAuth.username,
+    adminPin: initialAuth.pin,
     remoteTracks: [],
     localTracks: [],
     currentTrack: null,
@@ -69,9 +90,12 @@
   // DOM refs
   const els = {
     connectionBadge: document.getElementById('connectionBadge'),
+    roleBadge: document.getElementById('roleBadge'),
     localFileInput: document.getElementById('localFileInput'),
     openUploadBtn: document.getElementById('openUploadBtn'),
     openSettingsBtn: document.getElementById('openSettingsBtn'),
+    openLoginBtn: document.getElementById('openLoginBtn'),
+    logoutBtn: document.getElementById('logoutBtn'),
     refreshBtn: document.getElementById('refreshBtn'),
     trackCount: document.getElementById('trackCount'),
 
@@ -100,6 +124,7 @@
     segmentToggleWrap: document.getElementById('segmentToggleWrap'),
     segmentToggle: document.getElementById('segmentToggle'),
     segmentToggleLabel: document.getElementById('segmentToggleLabel'),
+    segmentControlsRow: document.getElementById('segmentControlsRow'),
     setStartBtn: document.getElementById('setStartBtn'),
     segmentStartInput: document.getElementById('segmentStartInput'),
     setEndBtn: document.getElementById('setEndBtn'),
@@ -143,6 +168,16 @@
     transcriptPin: document.getElementById('transcriptPin'),
     transcriptSaveStatus: document.getElementById('transcriptSaveStatus'),
     saveTranscriptBtn: document.getElementById('saveTranscriptBtn'),
+
+    // Login modal
+    loginModal: document.getElementById('loginModal'),
+    loginForm: document.getElementById('loginForm'),
+    loginUsername: document.getElementById('loginUsername'),
+    loginPassword: document.getElementById('loginPassword'),
+    loginRemember: document.getElementById('loginRemember'),
+    loginStatus: document.getElementById('loginStatus'),
+    loginSubmitBtn: document.getElementById('loginSubmitBtn'),
+    continueGuestBtn: document.getElementById('continueGuestBtn'),
 
     // Settings modal
     settingsModal: document.getElementById('settingsModal'),
@@ -188,6 +223,76 @@
     return null;
   }
 
+  function isAdmin() {
+    return state.role === 'admin';
+  }
+
+  function persistAuthSession({ role, username, pin, remember }) {
+    sessionStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
+    localStorage.removeItem(STORAGE_KEYS.AUTH_SESSION);
+    localStorage.removeItem(STORAGE_KEYS.ADMIN_PIN);
+
+    if (role === 'admin' && pin) {
+      const payload = JSON.stringify({ role: 'admin', username: username || 'admin', pin });
+      if (remember) localStorage.setItem(STORAGE_KEYS.AUTH_SESSION, payload);
+      else sessionStorage.setItem(STORAGE_KEYS.AUTH_SESSION, payload);
+    }
+  }
+
+  function applyAuthUI() {
+    const admin = isAdmin();
+    els.roleBadge.textContent = admin ? '🛡️ Admin' : '👤 Guest';
+    els.roleBadge.className = `status-badge ${admin ? 'role-admin' : 'role-guest'}`;
+    els.roleBadge.title = admin
+      ? `Đang đăng nhập Admin (${state.username}) — Có toàn quyền upload & chỉnh sửa`
+      : 'Chế độ Guest — Chỉ xem và nghe audio';
+
+    els.openUploadBtn.hidden = !admin;
+    els.openSettingsBtn.hidden = !admin;
+    els.openLoginBtn.hidden = admin;
+    els.logoutBtn.hidden = !admin;
+    els.editTranscriptBtn.hidden = !admin;
+
+    if (state.currentTrack) {
+      if (!state.currentTrack.isDemo) {
+        els.playerMeta.textContent = admin
+          ? 'Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Lại từ đầu) • [ / ] (Đặt Start / End)'
+          : 'Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Lại từ đầu)';
+      }
+      if (!admin) {
+        state.segment = loadTrackSegment(state.currentTrack);
+      }
+    }
+
+    renderTrackList();
+    renderSegmentUI();
+    renderTranscript();
+  }
+
+  function logoutToGuest() {
+    persistAuthSession({ role: 'guest', username: 'guest', pin: '', remember: false });
+    state.role = 'guest';
+    state.username = 'guest';
+    state.adminPin = '';
+    applyAuthUI();
+  }
+
+  async function verifyStoredAdminSession() {
+    if (!isAdmin() || !state.apiBase || !state.adminPin) return;
+    try {
+      const res = await fetch(`${state.apiBase}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: state.username, password: state.adminPin }),
+      });
+      if (res.status === 401) {
+        logoutToGuest();
+      }
+    } catch {
+      // Mất mạng tạm thời thì giữ nguyên trạng thái đã lưu
+    }
+  }
+
   function isRemoteTrack(track) {
     return Boolean(track && !track.isLocal && !track.isDemo && state.apiBase);
   }
@@ -226,6 +331,7 @@
 
     if (isRemoteTrack(track)) {
       const cloudSeg = normalizeSegment(track.segment);
+      if (!isAdmin()) return cloudSeg;
       const cloudTime = track.segmentUpdatedAt ? Date.parse(track.segmentUpdatedAt) || 0 : 0;
       const localTime = localEntry && typeof localEntry.savedAt === 'number' ? localEntry.savedAt : 0;
       if (localEntry && localTime > cloudTime) {
@@ -234,7 +340,7 @@
       return cloudSeg;
     }
 
-    return normalizeSegment(localEntry);
+    return isAdmin() ? normalizeSegment(localEntry) : { start: null, end: null, enabled: false };
   }
 
   function saveTrackSegment(track, seg, syncedWithCloud = false) {
@@ -423,7 +529,7 @@
                 ${hasSeg ? `<span class="tag tag-seg" title="Đã đặt đoạn tùy chỉnh">✂️ ${formatTimePrecise(seg.start)}–${formatTimePrecise(seg.end)}</span>` : ''}
                 ${hasTranscript ? '<span class="tag" title="Đã có transcript">📝</span>' : ''}
               </div>
-              ${!t.isLocal && !t.isDemo ? `<button type="button" class="track-delete-btn" data-delete-id="${escapeHtml(t.id)}" title="Xóa khỏi R2">🗑</button>` : ''}
+              ${isAdmin() && !t.isLocal && !t.isDemo ? `<button type="button" class="track-delete-btn" data-delete-id="${escapeHtml(t.id)}" title="Xóa khỏi R2">🗑</button>` : ''}
             </div>
             <div class="track-title">${escapeHtml(t.title || t.fileName || 'Untitled')}</div>
           </div>
@@ -547,18 +653,23 @@
     const hasAudio = Boolean(state.currentTrack?.audioUrl);
     const valid = hasValidSegment();
     const active = isSegmentActive();
+    const admin = isAdmin();
     const remote = isRemoteTrack(state.currentTrack);
     const invalidRange = state.segment.start !== null && state.segment.end !== null && state.segment.end <= state.segment.start;
 
-    els.setStartBtn.disabled = !hasAudio;
-    els.setEndBtn.disabled = !hasAudio;
-    els.segmentStartInput.disabled = !hasAudio;
-    els.segmentEndInput.disabled = !hasAudio;
-    els.resetSegmentBtn.disabled = !hasAudio || (state.segment.start === null && state.segment.end === null);
+    // Guest không có quyền chỉnh sửa Start/End: chỉ thấy công tắc bật/tắt nếu Admin đã lưu sẵn đoạn cho bài này
+    els.segmentControlsRow.hidden = !admin;
+    els.segmentBox.hidden = !admin && !valid;
 
-    // Nút Lưu lên Cloudflare R2 (hiện cho bài trên R2)
-    els.saveSegmentCloudBtn.hidden = !remote;
-    if (remote) {
+    els.setStartBtn.disabled = !hasAudio || !admin;
+    els.setEndBtn.disabled = !hasAudio || !admin;
+    els.segmentStartInput.disabled = !hasAudio || !admin;
+    els.segmentEndInput.disabled = !hasAudio || !admin;
+    els.resetSegmentBtn.disabled = !hasAudio || !admin || (state.segment.start === null && state.segment.end === null);
+
+    // Nút Lưu lên Cloudflare R2 (chỉ hiện cho Admin trên bài R2)
+    els.saveSegmentCloudBtn.hidden = !admin || !remote;
+    if (admin && remote) {
       const cloudSeg = normalizeSegment(state.currentTrack.segment);
       const isDirty = !segmentsEqual(state.segment, cloudSeg);
       els.saveSegmentCloudBtn.disabled = !hasAudio || invalidRange;
@@ -616,7 +727,7 @@
   }
 
   async function saveSegmentToCloud() {
-    if (!isRemoteTrack(state.currentTrack)) return;
+    if (!isAdmin() || !isRemoteTrack(state.currentTrack)) return;
     if (state.segment.start !== null && state.segment.end !== null && state.segment.end <= state.segment.start) {
       renderSegmentUI('Điểm End phải lớn hơn điểm Start trước khi lưu lên R2.', 'error');
       return;
@@ -690,7 +801,9 @@
     const enabled = Boolean(nextEnabled && valid);
 
     state.segment = { start, end, enabled };
-    saveTrackSegment(state.currentTrack, state.segment);
+    if (isAdmin()) {
+      saveTrackSegment(state.currentTrack, state.segment);
+    }
     renderSegmentUI(feedbackMsg);
     renderTrackList();
 
@@ -724,19 +837,19 @@
   }
 
   function setStartFromCurrent() {
-    if (!state.currentTrack?.audioUrl) return;
+    if (!isAdmin() || !state.currentTrack?.audioUrl) return;
     const now = Math.round(els.audioEl.currentTime * 10) / 10;
     applySegmentChange(now, state.segment.end, state.segment.enabled);
   }
 
   function setEndFromCurrent() {
-    if (!state.currentTrack?.audioUrl) return;
+    if (!isAdmin() || !state.currentTrack?.audioUrl) return;
     const now = Math.round(els.audioEl.currentTime * 10) / 10;
     applySegmentChange(state.segment.start, now, state.segment.enabled);
   }
 
   function resetSegment() {
-    if (!state.currentTrack?.audioUrl) return;
+    if (!isAdmin() || !state.currentTrack?.audioUrl) return;
     clearGapTimers();
     stopSegmentMonitor();
     state.loopEndingGuard = false;
@@ -775,8 +888,10 @@
 
     els.playerTitle.textContent = track.title || track.fileName || 'Bài nghe';
     els.playerMeta.textContent = track.isDemo
-      ? 'Đây là bài mẫu để xem giao diện Transcript. Bấm "📂 Nghe file máy" hoặc "☁️ Upload lên R2" để nghe file thật.'
-      : 'Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Lại từ đầu) • [ / ] (Đặt Start / End)';
+      ? 'Đây là bài mẫu để xem giao diện Transcript. Bấm "📂 Nghe file máy" hoặc đăng nhập Admin để Upload lên R2.'
+      : isAdmin()
+        ? 'Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Lại từ đầu) • [ / ] (Đặt Start / End)'
+        : 'Phím tắt: Space (Phát/Dừng) • ← / → (Tua 5s) • R (Lại từ đầu)';
 
     const hasAudio = Boolean(track.audioUrl);
     els.audioEl.src = hasAudio ? track.audioUrl : '';
@@ -898,7 +1013,7 @@
       }
       if (changed) {
         if (!hasValidSegment()) state.segment.enabled = false;
-        saveTrackSegment(state.currentTrack, state.segment);
+        if (isAdmin()) saveTrackSegment(state.currentTrack, state.segment);
       }
     }
 
@@ -960,6 +1075,7 @@
   });
 
   els.segmentStartInput.addEventListener('change', () => {
+    if (!isAdmin()) return;
     const raw = els.segmentStartInput.value.trim();
     if (!raw) {
       applySegmentChange(null, state.segment.end, false);
@@ -974,6 +1090,7 @@
   });
 
   els.segmentEndInput.addEventListener('change', () => {
+    if (!isAdmin()) return;
     const raw = els.segmentEndInput.value.trim();
     if (!raw) {
       applySegmentChange(state.segment.start, null, false);
@@ -1042,10 +1159,10 @@
     } else if (e.key.toLowerCase() === 'r') {
       e.preventDefault();
       startPlaybackFromLoop1();
-    } else if (e.key === '[') {
+    } else if (e.key === '[' && isAdmin()) {
       e.preventDefault();
       setStartFromCurrent();
-    } else if (e.key === ']') {
+    } else if (e.key === ']' && isAdmin()) {
       e.preventDefault();
       setEndFromCurrent();
     }
@@ -1093,7 +1210,7 @@
   });
 
   async function handleDeleteTrack(trackId) {
-    if (!state.apiBase) return;
+    if (!isAdmin() || !state.apiBase) return;
     const pin = state.adminPin || prompt('Nhập mã PIN quản trị (ADMIN_PIN) để xóa bài này khỏi Cloudflare R2:');
     if (!pin) return;
     if (!confirm('Bạn chắc chắn muốn xóa bài nghe này khỏi Cloudflare R2?')) return;
@@ -1154,8 +1271,9 @@
 
     const lines = Array.isArray(track.transcript) ? track.transcript : [];
     if (lines.length === 0) {
-      els.transcriptContent.innerHTML =
-        '<p class="empty-state">Bài này chưa có transcript. Bấm nút <strong>✏️ Nhập / Sửa</strong> ở góc phải để thêm Anh - Việt nhé.</p>';
+      els.transcriptContent.innerHTML = isAdmin()
+        ? '<p class="empty-state">Bài này chưa có transcript. Bấm nút <strong>✏️ Nhập / Sửa</strong> ở góc phải để thêm Anh - Việt nhé.</p>'
+        : '<p class="empty-state">Bài này chưa có transcript.</p>';
       return;
     }
 
@@ -1219,7 +1337,7 @@
   }
 
   els.editTranscriptBtn.addEventListener('click', () => {
-    if (!state.currentTrack) return;
+    if (!isAdmin() || !state.currentTrack) return;
     els.transcriptModalTrackName.textContent = state.currentTrack.title || '';
     els.transcriptRows.innerHTML = '';
     const existing = state.currentTrack.transcript || [];
@@ -1263,7 +1381,7 @@
 
   els.transcriptForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!state.currentTrack) return;
+    if (!isAdmin() || !state.currentTrack) return;
 
     const lines = [...els.transcriptRows.querySelectorAll('.editor-row')]
       .map((row) => ({
@@ -1323,6 +1441,7 @@
 
   // ===== Upload Modal =====
   els.openUploadBtn.addEventListener('click', () => {
+    if (!isAdmin()) return;
     els.uploadWarning.hidden = Boolean(state.apiBase);
     els.uploadPin.value = state.adminPin;
     els.uploadStatus.textContent = '';
@@ -1332,6 +1451,7 @@
 
   els.uploadForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!isAdmin()) return;
     if (!state.apiBase) {
       els.uploadStatus.textContent = 'Hãy cấu hình Worker API URL trong ⚙️ Cài đặt trước.';
       els.uploadStatus.className = 'status-text error';
@@ -1378,8 +1498,84 @@
     }
   });
 
+  // ===== Login / Logout Modal =====
+  els.openLoginBtn.addEventListener('click', () => {
+    els.loginUsername.value = 'admin';
+    els.loginPassword.value = '';
+    els.loginStatus.textContent = '';
+    els.loginStatus.className = 'status-text';
+    els.loginModal.showModal();
+    setTimeout(() => els.loginPassword.focus(), 50);
+  });
+
+  els.continueGuestBtn.addEventListener('click', () => {
+    logoutToGuest();
+    els.loginModal.close();
+  });
+
+  els.logoutBtn.addEventListener('click', () => {
+    logoutToGuest();
+  });
+
+  els.loginForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const username = els.loginUsername.value.trim();
+    const password = els.loginPassword.value;
+    const remember = els.loginRemember.checked;
+
+    if (!username || !password) {
+      els.loginStatus.textContent = 'Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.';
+      els.loginStatus.className = 'status-text error';
+      return;
+    }
+
+    if (!state.apiBase) {
+      if (username.toLowerCase() === 'admin') {
+        state.role = 'admin';
+        state.username = 'admin';
+        state.adminPin = password;
+        persistAuthSession({ role: 'admin', username: 'admin', pin: password, remember });
+        applyAuthUI();
+        els.loginModal.close();
+      } else {
+        els.loginStatus.textContent = 'Chế độ Local chỉ hỗ trợ tên đăng nhập "admin".';
+        els.loginStatus.className = 'status-text error';
+      }
+      return;
+    }
+
+    els.loginSubmitBtn.disabled = true;
+    els.loginStatus.textContent = 'Đang xác thực tài khoản Admin...';
+    els.loginStatus.className = 'status-text';
+
+    try {
+      const res = await fetch(`${state.apiBase}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Sai tên đăng nhập hoặc mật khẩu Admin.');
+      }
+
+      state.role = 'admin';
+      state.username = data.username || 'admin';
+      state.adminPin = password;
+      persistAuthSession({ role: 'admin', username: state.username, pin: password, remember });
+      applyAuthUI();
+      els.loginModal.close();
+    } catch (err) {
+      els.loginStatus.textContent = err.message;
+      els.loginStatus.className = 'status-text error';
+    } finally {
+      els.loginSubmitBtn.disabled = false;
+    }
+  });
+
   // ===== Settings Modal =====
   els.openSettingsBtn.addEventListener('click', () => {
+    if (!isAdmin()) return;
     els.settingsApiUrl.value = state.apiBase;
     els.settingsPin.value = state.adminPin;
     els.settingsStatus.textContent = '';
@@ -1413,14 +1609,17 @@
 
   els.settingsForm.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!isAdmin()) return;
     state.apiBase = els.settingsApiUrl.value.trim().replace(/\/+$/, '');
     state.adminPin = els.settingsPin.value.trim();
 
     if (state.apiBase) localStorage.setItem(STORAGE_KEYS.API_BASE, state.apiBase);
     else localStorage.removeItem(STORAGE_KEYS.API_BASE);
 
-    if (state.adminPin) localStorage.setItem(STORAGE_KEYS.ADMIN_PIN, state.adminPin);
-    else localStorage.removeItem(STORAGE_KEYS.ADMIN_PIN);
+    const remembered = Boolean(localStorage.getItem(STORAGE_KEYS.AUTH_SESSION));
+    if (state.adminPin) {
+      persistAuthSession({ role: 'admin', username: state.username, pin: state.adminPin, remember: remembered });
+    }
 
     els.settingsModal.close();
     await loadRemoteTracks();
@@ -1435,6 +1634,8 @@
   });
 
   // Init
+  applyAuthUI();
+  verifyStoredAdminSession();
   loadRemoteTracks().then(() => {
     const all = getAllTracks();
     if (all.length > 0 && !state.currentTrack) {

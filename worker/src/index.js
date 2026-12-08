@@ -154,6 +154,38 @@ export default {
       return jsonResponse({ ok: true, service: 'toeic-repeat-audio-api' }, 200, env, request);
     }
 
+    // POST /api/auth/login - Xác thực tài khoản Admin
+    if (request.method === 'POST' && pathname === '/api/auth/login') {
+      if (!env.ADMIN_PIN) {
+        return jsonResponse(
+          { error: 'Server chưa cấu hình ADMIN_PIN.' },
+          500,
+          env,
+          request
+        );
+      }
+      const body = await request.json().catch(() => ({}));
+      const expectedUser = (env.ADMIN_USERNAME || 'admin').trim().toLowerCase();
+      const username = String(body.username || '').trim().toLowerCase();
+      const password = String(body.password || '');
+
+      if (username !== expectedUser || password !== env.ADMIN_PIN) {
+        return jsonResponse(
+          { error: 'Sai tên đăng nhập hoặc mật khẩu Admin.' },
+          401,
+          env,
+          request
+        );
+      }
+
+      return jsonResponse(
+        { ok: true, role: 'admin', username: env.ADMIN_USERNAME || 'admin' },
+        200,
+        env,
+        request
+      );
+    }
+
     // GET /api/tracks - Lấy danh sách tất cả bài nghe
     if (request.method === 'GET' && pathname === '/api/tracks') {
       const tracks = await readCatalog(env.AUDIO_BUCKET);
