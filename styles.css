@@ -593,6 +593,14 @@ body {
   color: #fca5a5;
 }
 
+.segment-feedback.success {
+  color: #6ee7b7;
+}
+
+.segment-feedback.info {
+  color: #93c5fd;
+}
+
 .tag-seg {
   color: #34d399;
   border-color: rgba(16, 185, 129, 0.4);

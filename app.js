@@ -105,6 +105,7 @@
     setEndBtn: document.getElementById('setEndBtn'),
     segmentEndInput: document.getElementById('segmentEndInput'),
     resetSegmentBtn: document.getElementById('resetSegmentBtn'),
+    saveSegmentCloudBtn: document.getElementById('saveSegmentCloudBtn'),
     segmentFeedback: document.getElementById('segmentFeedback'),
     repeatPresets: document.getElementById('repeatPresets'),
     customRepeatInput: document.getElementById('customRepeatInput'),
@@ -187,6 +188,24 @@
     return null;
   }
 
+  function isRemoteTrack(track) {
+    return Boolean(track && !track.isLocal && !track.isDemo && state.apiBase);
+  }
+
+  function normalizeSegment(raw) {
+    if (!raw || typeof raw !== 'object') return { start: null, end: null, enabled: false };
+    const start = typeof raw.start === 'number' && Number.isFinite(raw.start) && raw.start >= 0 ? Math.round(raw.start * 10) / 10 : null;
+    const end = typeof raw.end === 'number' && Number.isFinite(raw.end) && raw.end >= 0 ? Math.round(raw.end * 10) / 10 : null;
+    const enabled = Boolean(raw.enabled && start !== null && end !== null && end > start);
+    return { start, end, enabled };
+  }
+
+  function segmentsEqual(a, b) {
+    const na = normalizeSegment(a);
+    const nb = normalizeSegment(b);
+    return na.start === nb.start && na.end === nb.end && na.enabled === nb.enabled;
+  }
+
   function getSegmentStorageKey(track) {
     if (!track) return '';
     return track.isLocal ? `local:${track.fileName || track.title || track.id}` : track.id;
@@ -203,25 +222,35 @@
   function loadTrackSegment(track) {
     const key = getSegmentStorageKey(track);
     if (!key) return { start: null, end: null, enabled: false };
-    const saved = getTrackSegmentMap()[key];
-    if (!saved || typeof saved !== 'object') return { start: null, end: null, enabled: false };
-    const start = typeof saved.start === 'number' && Number.isFinite(saved.start) && saved.start >= 0 ? saved.start : null;
-    const end = typeof saved.end === 'number' && Number.isFinite(saved.end) && saved.end >= 0 ? saved.end : null;
-    const enabled = Boolean(saved.enabled && start !== null && end !== null && end > start);
-    return { start, end, enabled };
+    const localEntry = getTrackSegmentMap()[key];
+
+    if (isRemoteTrack(track)) {
+      const cloudSeg = normalizeSegment(track.segment);
+      const cloudTime = track.segmentUpdatedAt ? Date.parse(track.segmentUpdatedAt) || 0 : 0;
+      const localTime = localEntry && typeof localEntry.savedAt === 'number' ? localEntry.savedAt : 0;
+      if (localEntry && localTime > cloudTime) {
+        return normalizeSegment(localEntry);
+      }
+      return cloudSeg;
+    }
+
+    return normalizeSegment(localEntry);
   }
 
-  function saveTrackSegment(track, seg) {
+  function saveTrackSegment(track, seg, syncedWithCloud = false) {
     const key = getSegmentStorageKey(track);
     if (!key) return;
     const map = getTrackSegmentMap();
-    if (seg.start === null && seg.end === null) {
+    if (syncedWithCloud && isRemoteTrack(track)) {
+      delete map[key];
+    } else if (!isRemoteTrack(track) && seg.start === null && seg.end === null) {
       delete map[key];
     } else {
       map[key] = {
         start: seg.start,
         end: seg.end,
         enabled: Boolean(seg.enabled && hasValidSegment(seg)),
+        savedAt: Date.now(),
       };
     }
     localStorage.setItem(STORAGE_KEYS.TRACK_SEGMENTS, JSON.stringify(map));
@@ -307,6 +336,15 @@
       const data = await res.json();
       state.remoteTracks = Array.isArray(data.tracks) ? data.tracks : [];
       updateConnectionBadge(true, `Cloudflare R2 (${state.remoteTracks.length})`);
+      if (state.currentTrack && !state.currentTrack.isLocal && !state.currentTrack.isDemo) {
+        const refreshed = state.remoteTracks.find((t) => t.id === state.currentTrack.id);
+        if (refreshed) {
+          state.currentTrack = refreshed;
+          state.segment = loadTrackSegment(refreshed);
+          renderSegmentUI();
+          renderTranscript();
+        }
+      }
     } catch (err) {
       console.error(err);
       updateConnectionBadge(false, 'Lỗi kết nối Worker');
@@ -367,12 +405,11 @@
       return;
     }
 
-    const segMap = getTrackSegmentMap();
     els.trackList.innerHTML = tracks
       .map((t) => {
         const isActive = state.currentTrack && state.currentTrack.id === t.id;
         const hasTranscript = Array.isArray(t.transcript) && t.transcript.length > 0;
-        const seg = segMap[getSegmentStorageKey(t)];
+        const seg = isActive ? state.segment : loadTrackSegment(t);
         const hasSeg = seg && hasValidSegment(seg);
         return `
           <div class="track-item ${isActive ? 'active' : ''}" data-id="${escapeHtml(t.id)}" role="button" tabindex="0">
@@ -506,16 +543,28 @@
     els.segmentHighlight.hidden = false;
   }
 
-  function renderSegmentUI(feedbackMsg = '') {
+  function renderSegmentUI(feedbackMsg = '', feedbackType = 'error') {
     const hasAudio = Boolean(state.currentTrack?.audioUrl);
     const valid = hasValidSegment();
     const active = isSegmentActive();
+    const remote = isRemoteTrack(state.currentTrack);
+    const invalidRange = state.segment.start !== null && state.segment.end !== null && state.segment.end <= state.segment.start;
 
     els.setStartBtn.disabled = !hasAudio;
     els.setEndBtn.disabled = !hasAudio;
     els.segmentStartInput.disabled = !hasAudio;
     els.segmentEndInput.disabled = !hasAudio;
     els.resetSegmentBtn.disabled = !hasAudio || (state.segment.start === null && state.segment.end === null);
+
+    // Nút Lưu lên Cloudflare R2 (hiện cho bài trên R2)
+    els.saveSegmentCloudBtn.hidden = !remote;
+    if (remote) {
+      const cloudSeg = normalizeSegment(state.currentTrack.segment);
+      const isDirty = !segmentsEqual(state.segment, cloudSeg);
+      els.saveSegmentCloudBtn.disabled = !hasAudio || invalidRange;
+      els.saveSegmentCloudBtn.className = `btn btn-sm ${isDirty ? 'btn-primary' : 'btn-secondary'}`;
+      els.saveSegmentCloudBtn.textContent = isDirty ? '☁️ Lưu lên R2' : '☁️ Đã lưu R2';
+    }
 
     const canToggle = hasAudio && valid;
     els.segmentToggle.disabled = !canToggle;
@@ -547,19 +596,85 @@
       els.segmentSummaryBadge.className = 'segment-badge';
     }
 
-    let err = feedbackMsg;
-    if (!err && state.segment.start !== null && state.segment.end !== null && state.segment.end <= state.segment.start) {
-      err = `Điểm End (${formatTimePrecise(state.segment.end)}) phải lớn hơn điểm Start (${formatTimePrecise(state.segment.start)}).`;
+    let msg = feedbackMsg;
+    let msgType = feedbackType;
+    if (!msg && invalidRange) {
+      msg = `Điểm End (${formatTimePrecise(state.segment.end)}) phải lớn hơn điểm Start (${formatTimePrecise(state.segment.start)}).`;
+      msgType = 'error';
     }
-    if (err) {
-      els.segmentFeedback.textContent = err;
+    if (msg) {
+      els.segmentFeedback.textContent = msg;
+      els.segmentFeedback.className = `segment-feedback ${msgType}`.trim();
       els.segmentFeedback.hidden = false;
     } else {
       els.segmentFeedback.textContent = '';
+      els.segmentFeedback.className = 'segment-feedback';
       els.segmentFeedback.hidden = true;
     }
 
     updateSegmentHighlight();
+  }
+
+  async function saveSegmentToCloud() {
+    if (!isRemoteTrack(state.currentTrack)) return;
+    if (state.segment.start !== null && state.segment.end !== null && state.segment.end <= state.segment.start) {
+      renderSegmentUI('Điểm End phải lớn hơn điểm Start trước khi lưu lên R2.', 'error');
+      return;
+    }
+
+    const pin = state.adminPin || prompt('Nhập mã PIN quản trị (ADMIN_PIN) để lưu đoạn Start – End lên Cloudflare R2:');
+    if (!pin) return;
+
+    els.saveSegmentCloudBtn.disabled = true;
+    renderSegmentUI('Đang lưu đoạn Start – End lên Cloudflare R2...', 'info');
+
+    const payloadSegment =
+      state.segment.start === null && state.segment.end === null
+        ? null
+        : {
+            start: state.segment.start,
+            end: state.segment.end,
+            enabled: isSegmentActive(),
+          };
+
+    try {
+      const res = await fetch(`${state.apiBase}/api/tracks/${encodeURIComponent(state.currentTrack.id)}/segment`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Pin': pin.trim(),
+        },
+        body: JSON.stringify({ segment: payloadSegment }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+      const savedTrack = data.track || {};
+      state.currentTrack.segment = savedTrack.segment ?? payloadSegment;
+      state.currentTrack.segmentUpdatedAt = savedTrack.segmentUpdatedAt || new Date().toISOString();
+
+      const idx = state.remoteTracks.findIndex((t) => t.id === state.currentTrack.id);
+      if (idx !== -1) {
+        state.remoteTracks[idx].segment = state.currentTrack.segment;
+        state.remoteTracks[idx].segmentUpdatedAt = state.currentTrack.segmentUpdatedAt;
+      }
+
+      state.segment = normalizeSegment(state.currentTrack.segment);
+      saveTrackSegment(state.currentTrack, state.segment, true);
+      renderTrackList();
+      renderSegmentUI(
+        payloadSegment
+          ? '✅ Đã lưu đoạn Start – End lên Cloudflare R2 (đồng bộ trên mọi thiết bị)!'
+          : '✅ Đã xóa đoạn tùy chỉnh trên Cloudflare R2 (về mặc định toàn bài)!',
+        'success'
+      );
+    } catch (err) {
+      renderSegmentUI(`Lỗi lưu lên R2: ${err.message}`, 'error');
+    } finally {
+      if (isRemoteTrack(state.currentTrack)) {
+        els.saveSegmentCloudBtn.disabled = false;
+      }
+    }
   }
 
   function applySegmentChange(nextStart, nextEnd, nextEnabled, feedbackMsg = '') {
@@ -834,6 +949,7 @@
   els.setStartBtn.addEventListener('click', setStartFromCurrent);
   els.setEndBtn.addEventListener('click', setEndFromCurrent);
   els.resetSegmentBtn.addEventListener('click', resetSegment);
+  els.saveSegmentCloudBtn.addEventListener('click', saveSegmentToCloud);
 
   els.segmentToggle.addEventListener('change', () => {
     if (!hasValidSegment()) {

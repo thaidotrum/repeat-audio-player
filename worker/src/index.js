@@ -82,6 +82,45 @@ function sanitizeTranscript(raw) {
     .filter((line) => line.en || line.vi);
 }
 
+function sanitizeSegment(raw) {
+  if (!raw || typeof raw !== 'object') return { ok: true, segment: null };
+  const start =
+    raw.start === null || raw.start === undefined || raw.start === ''
+      ? null
+      : Number(raw.start);
+  const end =
+    raw.end === null || raw.end === undefined || raw.end === ''
+      ? null
+      : Number(raw.end);
+
+  if (start !== null && (!Number.isFinite(start) || start < 0)) {
+    return { ok: false, error: 'Giá trị Start không hợp lệ.' };
+  }
+  if (end !== null && (!Number.isFinite(end) || end < 0)) {
+    return { ok: false, error: 'Giá trị End không hợp lệ.' };
+  }
+  if (start === null && end === null) {
+    return { ok: true, segment: null };
+  }
+
+  const cleanStart = start === null ? null : Math.round(start * 10) / 10;
+  const cleanEnd = end === null ? null : Math.round(end * 10) / 10;
+
+  if (cleanStart !== null && cleanEnd !== null && cleanEnd <= cleanStart) {
+    return { ok: false, error: 'Điểm End phải lớn hơn điểm Start.' };
+  }
+
+  const validPair = cleanStart !== null && cleanEnd !== null && cleanEnd > cleanStart;
+  return {
+    ok: true,
+    segment: {
+      start: cleanStart,
+      end: cleanEnd,
+      enabled: Boolean(validPair && raw.enabled),
+    },
+  };
+}
+
 function parseRangeHeader(rangeHeader, totalSize) {
   if (!rangeHeader || !rangeHeader.startsWith('bytes=')) return null;
   const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
@@ -281,6 +320,37 @@ export default {
         ...catalog[index],
         transcript,
         updatedAt: new Date().toISOString(),
+      };
+      await writeCatalog(env.AUDIO_BUCKET, catalog);
+
+      return jsonResponse({ track: catalog[index] }, 200, env, request);
+    }
+
+    // PUT /api/tracks/:id/segment - Lưu đoạn Start - End tùy chỉnh lên R2
+    const segmentMatch = pathname.match(/^\/api\/tracks\/([^/]+)\/segment$/);
+    if (request.method === 'PUT' && segmentMatch) {
+      const auth = isAuthorized(request, env);
+      if (!auth.ok) return jsonResponse({ error: auth.reason }, 401, env, request);
+
+      const trackId = decodeURIComponent(segmentMatch[1]);
+      const body = await request.json().catch(() => ({}));
+      const parsed = sanitizeSegment(body.segment);
+      if (!parsed.ok) {
+        return jsonResponse({ error: parsed.error }, 400, env, request);
+      }
+
+      const catalog = await readCatalog(env.AUDIO_BUCKET);
+      const index = catalog.findIndex((t) => t.id === trackId);
+      if (index === -1) {
+        return jsonResponse({ error: 'Không tìm thấy bài nghe.' }, 404, env, request);
+      }
+
+      const nowIso = new Date().toISOString();
+      catalog[index] = {
+        ...catalog[index],
+        segment: parsed.segment,
+        segmentUpdatedAt: nowIso,
+        updatedAt: nowIso,
       };
       await writeCatalog(env.AUDIO_BUCKET, catalog);
 
